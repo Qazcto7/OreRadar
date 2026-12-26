@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "oreradar",
+  "version": "${version}",
+  "name": "OreRadar",
+  "description": "Lightweight, client-side ore proximity detector that reports nearby ores, distances, directions, and clickable coordinates locally in chat.",
+  "authors": [
+    "Kazim"
+  ],
+  "license": "MIT",
+  "icon": "assets/oreradar/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.oreradar.OreRadarClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.20.0",
+    "minecraft": "~26.4",
+    "java": ">=25",
+    "fabric-api": ">=0.167.0"
+  }
+}

@@ -20,7 +20,6 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.EnumMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -29,7 +28,11 @@ import java.util.function.Predicate;
 
 public final class OreScanner {
     public static final int MIN_RADIUS = 1;
-    public static final int MAX_RADIUS = 64;
+    public static final int MAX_RADIUS = 128;
+
+    private static final Comparator<OreDetectionResult> RESULT_ORDER = Comparator
+            .comparingInt((OreDetectionResult r) -> r.getOreType().getPriority())
+            .thenComparingDouble(OreDetectionResult::getMinDistanceSq);
 
     private OreScanner() {}
 
@@ -62,7 +65,20 @@ public final class OreScanner {
 
         radius = OreRadarConfig.clampRadius(radius);
         OreRadarConfig config = OreRadarConfig.get();
+
+        // Fast-path helpful feedback when user explicitly filters modded ores while modded detection is OFF
+        if (filter == OreType.OTHER && !config.isIncludeModdedOres()) {
+            sendClientChat(client, prefix().append(
+                    Component.translatable("oreradar.filter.modded_disabled").withStyle(ChatFormatting.YELLOW)
+            ));
+            return;
+        }
+
         OreType.OreLookup lookup = OreType.getLookup(config.isIncludeRawBlocks(), config.isIncludeModdedOres());
+        if (!lookup.hasAnyFor(filter)) {
+            sendNoneFound(client, radius, filter, 0, config.isFullHeightScan());
+            return;
+        }
 
         LocalPlayer player = client.player;
         ClientLevel level = client.level;
@@ -72,22 +88,26 @@ public final class OreScanner {
         double py = playerPos.y;
         double pz = playerPos.z;
         double radiusSq = (double) radius * radius;
+        boolean fullHeight = config.isFullHeightScan();
+        int trackedEntriesPerOre = (filter != null)
+                ? (detailed ? OreDetectionResult.MAX_FILTERED_DETAILED_ENTRIES : OreDetectionResult.MAX_DETAILED_ENTRIES)
+                : (detailed ? OreDetectionResult.MAX_DETAILED_ENTRIES : 1);
 
         int minX = ScanMath.minBlockCoord(px, radius);
         int maxX = ScanMath.maxBlockCoord(px, radius);
-        int minY = Math.max(level.getMinY(), ScanMath.minBlockCoord(py, radius));
-        int maxY = Math.min(level.getMaxY(), ScanMath.maxBlockCoord(py, radius));
+        int minY = fullHeight ? level.getMinY() : Math.max(level.getMinY(), ScanMath.minBlockCoord(py, radius));
+        int maxY = fullHeight ? level.getMaxY() : Math.min(level.getMaxY(), ScanMath.maxBlockCoord(py, radius));
         int minZ = ScanMath.minBlockCoord(pz, radius);
         int maxZ = ScanMath.maxBlockCoord(pz, radius);
 
-        Map<OreType, OreDetectionResult> vanillaOres = new EnumMap<>(OreType.class);
-        Map<Block, OreDetectionResult> moddedOres = new IdentityHashMap<>();
+        OreDetectionResult[] vanillaOres = new OreDetectionResult[OreType.COUNT];
+        int vanillaTypesFound = 0;
+        Map<Block, OreDetectionResult> moddedOres = null;
         int totalOresFound = 0;
+        int loadedChunksScanned = 0;
 
         if (minX <= maxX && minY <= maxY && minZ <= maxZ) {
-            Predicate<BlockState> sectionPredicate = (filter == null)
-                    ? lookup::isOre
-                    : state -> lookup.matchesFilter(state, filter);
+            Predicate<BlockState> sectionPredicate = lookup.sectionPredicate(filter);
             BlockState airState = Blocks.AIR.defaultBlockState();
 
             int minChunkX = minX >> 4;
@@ -119,6 +139,7 @@ public final class OreScanner {
                     if (chunk == null) {
                         continue;
                     }
+                    loadedChunksScanned++;
 
                     LevelChunkSection[] sections = chunk.getSections();
                     int minSectionIdx = Math.max(0, chunk.getSectionIndex(minY));
@@ -134,9 +155,11 @@ public final class OreScanner {
                         int startY = Math.max(minY, sectionMinY);
                         int endY = Math.min(maxY, sectionMinY + 15);
 
-                        double sectionDistSq = chunkDxzSq + ScanMath.distSqPointToSegment(py, startY + 0.5, endY + 0.5);
-                        if (sectionDistSq > radiusSq) {
-                            continue;
+                        if (!fullHeight) {
+                            double sectionDistSq = chunkDxzSq + ScanMath.distSqPointToSegment(py, startY + 0.5, endY + 0.5);
+                            if (sectionDistSq > radiusSq) {
+                                continue;
+                            }
                         }
 
                         PalettedContainer<BlockState> states = section.getStates();
@@ -145,27 +168,35 @@ public final class OreScanner {
                             continue;
                         }
 
-                        // Register-cached last non-ore BlockState skips ~90% of contiguous underground blocks in 1 cycle
-                        BlockState lastNonOre = airState;
+                        // 2-slot register cache skips dominant alternating terrain states (e.g. Netherrack/Lava, Stone/Deepslate)
+                        BlockState lastNonOre1 = airState;
+                        BlockState lastNonOre2 = airState;
 
                         // Iterate Y -> Z -> X to match PalettedContainer's linear memory layout
                         for (int y = startY; y <= endY; y++) {
                             double dy = (y + 0.5) - py;
                             double dySq = dy * dy;
-                            double remZ = radiusSq - dySq;
-                            if (remZ < 0.0) continue;
 
-                            double maxDz = Math.sqrt(remZ);
-                            int z0 = Math.max(startZ, ScanMath.minBlockCoord(pz, maxDz));
-                            int z1 = Math.min(endZ, ScanMath.maxBlockCoord(pz, maxDz));
-                            if (z0 > z1) continue;
+                            int z0;
+                            int z1;
+                            if (fullHeight) {
+                                z0 = startZ;
+                                z1 = endZ;
+                            } else {
+                                double remZ = radiusSq - dySq;
+                                if (remZ < 0.0) continue;
+                                double maxDz = Math.sqrt(remZ);
+                                z0 = Math.max(startZ, ScanMath.minBlockCoord(pz, maxDz));
+                                z1 = Math.min(endZ, ScanMath.maxBlockCoord(pz, maxDz));
+                                if (z0 > z1) continue;
+                            }
 
                             int localY = y & 15;
 
                             for (int z = z0; z <= z1; z++) {
                                 double dz = (z + 0.5) - pz;
-                                double dyzSq = dySq + dz * dz;
-                                double remX = radiusSq - dyzSq;
+                                double dzSq = dz * dz;
+                                double remX = fullHeight ? (radiusSq - dzSq) : (radiusSq - dySq - dzSq);
                                 if (remX < 0.0) continue;
 
                                 double maxDx = Math.sqrt(remX);
@@ -173,33 +204,50 @@ public final class OreScanner {
                                 int x1 = Math.min(endX, ScanMath.maxBlockCoord(px, maxDx));
                                 if (x0 > x1) continue;
 
+                                double dyzSq = dySq + dzSq;
                                 int localZ = z & 15;
 
                                 for (int x = x0; x <= x1; x++) {
                                     BlockState state = states.get(x & 15, localY, localZ);
-                                    if (state == lastNonOre) {
+                                    if (state == lastNonOre1 || state == lastNonOre2) {
                                         continue;
                                     }
 
                                     OreType ore = lookup.classify(state);
                                     if (ore == null || (filter != null && ore != filter)) {
-                                        lastNonOre = state;
+                                        lastNonOre2 = lastNonOre1;
+                                        lastNonOre1 = state;
                                         continue;
                                     }
 
                                     double dx = (x + 0.5) - px;
-                                    double distSq = dyzSq + dx * dx;
-                                    if (distSq > radiusSq) {
+                                    double dxSq = dx * dx;
+                                    double horizSq = dxSq + dzSq;
+                                    double distSq = dyzSq + dxSq;
+                                    if ((fullHeight ? horizSq : distSq) > radiusSq) {
                                         continue;
                                     }
 
                                     if (ore == OreType.OTHER) {
                                         Block block = state.getBlock();
-                                        moddedOres.computeIfAbsent(block, b -> new OreDetectionResult(OreType.OTHER, resolveBlockLabel(b), detailed))
-                                                  .addBlock(x, y, z, distSq);
+                                        if (moddedOres == null) {
+                                            moddedOres = new IdentityHashMap<>(8);
+                                        }
+                                        OreDetectionResult modRes = moddedOres.get(block);
+                                        if (modRes == null) {
+                                            modRes = new OreDetectionResult(OreType.OTHER, resolveBlockLabel(block), trackedEntriesPerOre);
+                                            moddedOres.put(block, modRes);
+                                        }
+                                        modRes.addBlock(x, y, z, distSq);
                                     } else {
-                                        vanillaOres.computeIfAbsent(ore, o -> new OreDetectionResult(o, o.getDisplayName(), detailed))
-                                                   .addBlock(x, y, z, distSq);
+                                        int ord = ore.ordinal();
+                                        OreDetectionResult res = vanillaOres[ord];
+                                        if (res == null) {
+                                            res = new OreDetectionResult(ore, ore.getDisplayName(), trackedEntriesPerOre);
+                                            vanillaOres[ord] = res;
+                                            vanillaTypesFound++;
+                                        }
+                                        res.addBlock(x, y, z, distSq);
                                     }
                                     totalOresFound++;
                                 }
@@ -211,15 +259,13 @@ public final class OreScanner {
         }
 
         if (totalOresFound == 0) {
-            Component noneComponent = (filter != null)
-                    ? Component.translatable("oreradar.scan.none_filtered", filter.getDisplayName(), radius + "m")
-                    : Component.translatable("oreradar.scan.none", radius + "m");
-            sendClientChat(client, prefix().append(noneComponent.copy().withStyle(ChatFormatting.RED)));
+            sendNoneFound(client, radius, filter, loadedChunksScanned, fullHeight);
             return;
         }
 
         // Output header
-        MutableComponent radiusComp = Component.literal(radius + "m").withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD);
+        MutableComponent radiusComp = Component.literal(radius + "m" + (fullHeight ? " ↕" : ""))
+                .withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD);
         MutableComponent headerBody = (filter != null)
                 ? Component.translatable("oreradar.scan.header_filtered",
                         filter.getDisplayName().copy().withStyle(style -> style.withColor(filter.getColorRgb()).withBold(true)),
@@ -228,12 +274,17 @@ public final class OreScanner {
         sendClientChat(client, prefix().append(headerBody.withStyle(ChatFormatting.GRAY)));
 
         // Combine & sort: vanilla ores by rarity priority, modded ores by nearest squared distance
-        List<OreDetectionResult> sortedResults = new ArrayList<>(vanillaOres.size() + moddedOres.size());
-        sortedResults.addAll(vanillaOres.values());
-        sortedResults.addAll(moddedOres.values());
-        sortedResults.sort(Comparator
-                .comparingInt((OreDetectionResult r) -> r.getOreType().getPriority())
-                .thenComparingDouble(OreDetectionResult::getMinDistanceSq));
+        int modCount = (moddedOres != null) ? moddedOres.size() : 0;
+        List<OreDetectionResult> sortedResults = new ArrayList<>(vanillaTypesFound + modCount);
+        for (OreDetectionResult res : vanillaOres) {
+            if (res != null) {
+                sortedResults.add(res);
+            }
+        }
+        if (moddedOres != null) {
+            sortedResults.addAll(moddedOres.values());
+        }
+        sortedResults.sort(RESULT_ORDER);
 
         boolean showDirection = config.isShowDirection();
 
@@ -267,7 +318,9 @@ public final class OreScanner {
             line.append(Component.literal(" ")).append(coordComp);
             sendClientChat(client, line);
 
-            if (detailed) {
+            // In focused single-ore scans (/oreradar Netherite) or explicit detail mode, list closest coordinates
+            boolean showCoordinateList = detailed || (filter != null && res.getCount() > 1);
+            if (showCoordinateList) {
                 List<OreDetectionResult.Entry> entries = res.getClosestEntries();
                 for (OreDetectionResult.Entry entry : entries) {
                     BlockPos entryPos = entry.pos();
@@ -301,6 +354,32 @@ public final class OreScanner {
         sendClientChat(client, prefix().append(
                 Component.translatable("oreradar.scan.footer", totalComp).withStyle(ChatFormatting.GRAY)
         ));
+    }
+
+    private static void sendNoneFound(
+            Minecraft client,
+            int radius,
+            OreType filter,
+            int loadedChunksScanned,
+            boolean fullHeight
+    ) {
+        Component noneComponent = (filter != null)
+                ? Component.translatable("oreradar.scan.none_filtered", filter.getDisplayName(), radius + "m")
+                : Component.translatable("oreradar.scan.none", radius + "m");
+        sendClientChat(client, prefix().append(noneComponent.copy().withStyle(ChatFormatting.RED)));
+
+        if (loadedChunksScanned == 0) {
+            sendClientChat(client, Component.literal("   » ").withStyle(ChatFormatting.DARK_GRAY)
+                    .append(Component.translatable("oreradar.scan.hint_no_chunks").withStyle(ChatFormatting.GRAY)));
+            return;
+        }
+        if (!fullHeight && (filter == OreType.ANCIENT_DEBRIS || filter == OreType.DIAMOND)) {
+            sendClientChat(client, Component.literal("   » ").withStyle(ChatFormatting.DARK_GRAY)
+                    .append(Component.translatable("oreradar.scan.hint_fullheight").withStyle(ChatFormatting.GRAY)));
+        } else if (!client.isLocalServer()) {
+            sendClientChat(client, Component.literal("   » ").withStyle(ChatFormatting.DARK_GRAY)
+                    .append(Component.translatable("oreradar.scan.hint_antixray", loadedChunksScanned).withStyle(ChatFormatting.GRAY)));
+        }
     }
 
     private static Component resolveBlockLabel(Block block) {

@@ -4,6 +4,36 @@ All notable changes to **OreRadar** are documented in this file.
 
 ---
 
+## [1.2.0] - 2026-12-29 (Minecraft 26.4 & 26.4.1)
+**Supported Minecraft Versions:** `26.4`, `26.4.1` (Fabric — single universal JAR)
+**Requirements:** Fabric Loader `>=0.20.1`, Fabric API `>=0.167.0`, Java `25+`
+
+### Added
+- **First-Class Netherite Debris Support:** Promoted `netherite_debris` (Ancient Debris) to top-priority display (`★`, priority `1`) with full English & Turkish alias support (`netherite`, `ancient_debris`, `debris`, `netherite_scrap`, `scrap`, `kalinti`, `antik_kalinti`, `antik`).
+- **Direct Single-Ore & Abbreviation Shorthand Commands:** Scan exclusively for one ore without typing `filter`:
+  - `/oreradar Netherite`, `/oreradar neth`, `/oreradar deb`, `/oreradar dia`, `/oreradar elmas`, `/oreradar altin`, `/oreradar kuv` (works identically with `/orescan`).
+  - Supports optional radius and `detail` in either order (`/oreradar Netherite 120`, `/oreradar Netherite detail`, `/oreradar Netherite 120 detail`, `/oreradar 120 Netherite`).
+  - Focused single-ore scans automatically display total count + nearest summary + up to **5 closest clickable coordinates** (`10` in `detail` mode) while hiding all other ores.
+  - Smart Turkish diacritic folding (`ı/İ`, `ğ`, `ü`, `ş`, `ö`, `ç`) and unambiguous prefix matching with helpful disambiguation prompts for ambiguous short prefixes (e.g. `c` → `copper, coal`).
+- **Expanded Block & Tag Detection:** Added `Blocks.GILDED_BLACKSTONE` (under Gold) and `ConventionalBlockTags.STORAGE_BLOCKS_RAW_{GOLD,IRON,COPPER}` when `rawblocks` is enabled.
+- **Full-Height Column Scan & Config Reset:**
+  - `/oreradar config fullheight <true|false>` — scans all loaded Y levels (surface to bedrock / Nether roof) within horizontal radius `R`.
+  - `/oreradar config reset` — restores defaults and rewrites `config/oreradar.json`.
+  - Raised `MAX_RADIUS` from `64` to **`128`** blocks.
+- **Full Turkish Localization (`tr_tr.json`):** Complete Turkish translation covering all 50 keys, commands, hints, and ore names.
+- **Transparent Zero-Ore Diagnostics:** When `0` ores are found, displays contextual hints (no loaded chunks yet, `fullheight` tip for deep Diamond/Netherite Debris, or loaded chunk count + multiplayer Anti-Xray awareness).
+
+### Changed
+- **Modernized `OreType` Architecture (Java 25):** Replaced 11 anonymous enum subclasses (`OreType$1..11.class`) with a single Java 25 `switch` expression and sealed `OreType.MatchResult`, reducing bytecode footprint.
+- **Faster Scanner Hot Path:** Replaced `EnumMap` with a flat `OreDetectionResult[]` array, lazily allocates modded ore maps only when modded ores are hit, pre-builds section `Predicate<BlockState>` instances & `presentTypeMask` inside `OreLookup` (zero per-scan lambda capture), and upgraded the non-ore terrain cache to a 2-slot register cache (skips alternating Stone/Deepslate and Netherrack/Lava pairs in O(1)).
+- **Strict Compiler Hygiene:** Enabled `-Xlint:all,-processing,-classfile -Werror` in `build.gradle.kts` with reproducible JAR timestamps/ordering.
+
+### Fixed
+- **Dead Code & Hardening:** Removed dead `OreRadarConfig.set(...)` and unused `OreLookup.matchesFilter(...)`, added null guards in `OreLookup` and `OreRadarConfig`, and cleaned up stray `.tmp` config files if atomic move fails.
+- **Brigadier Argument Dispatch:** Eliminated sibling `<radius>` vs `<ore>` argument ambiguity by routing through a single unified shorthand argument with zero-exception integer parsing (`tryParseInt`) and smart tab-completion.
+
+---
+
 ## [1.1.0+26.4] - 2026-12-20
 **Supported Minecraft Versions:** `26.4`, `26.4.1` (Fabric)
 **Requirements:** Fabric Loader `>=0.20.0`, Fabric API `>=0.167.0`, Java `25+`

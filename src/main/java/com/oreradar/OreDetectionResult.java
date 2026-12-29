@@ -3,7 +3,6 @@ package com.oreradar;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -12,6 +11,7 @@ import java.util.List;
  */
 public final class OreDetectionResult {
     public static final int MAX_DETAILED_ENTRIES = 5;
+    public static final int MAX_FILTERED_DETAILED_ENTRIES = 10;
 
     public record Entry(BlockPos pos, double distance) {}
 
@@ -24,9 +24,13 @@ public final class OreDetectionResult {
     private int count = 0;
 
     public OreDetectionResult(OreType oreType, Component displayName, boolean detailed) {
+        this(oreType, displayName, detailed ? MAX_DETAILED_ENTRIES : 1);
+    }
+
+    public OreDetectionResult(OreType oreType, Component displayName, int maxEntries) {
         this.oreType = oreType;
         this.displayName = displayName;
-        this.maxEntries = detailed ? MAX_DETAILED_ENTRIES : 1;
+        this.maxEntries = Math.max(1, maxEntries);
         this.packedPositions = new long[this.maxEntries];
         this.distancesSq = new double[this.maxEntries];
     }
@@ -79,10 +83,10 @@ public final class OreDetectionResult {
         if (entryCount == 0) {
             return List.of();
         }
-        List<Entry> entries = new ArrayList<>(entryCount);
+        Entry[] entries = new Entry[entryCount];
         for (int i = 0; i < entryCount; i++) {
-            entries.add(new Entry(BlockPos.of(packedPositions[i]), Math.sqrt(distancesSq[i])));
+            entries[i] = new Entry(BlockPos.of(packedPositions[i]), Math.sqrt(distancesSq[i]));
         }
-        return List.copyOf(entries);
+        return List.of(entries);
     }
 }

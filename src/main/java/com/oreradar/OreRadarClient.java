@@ -5,6 +5,7 @@ import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
@@ -22,7 +23,8 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.resources.Identifier;
 
-import java.util.Locale;
+import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 public final class OreRadarClient implements ClientModInitializer {
     public static final String MOD_ID = "oreradar";
@@ -31,10 +33,33 @@ public final class OreRadarClient implements ClientModInitializer {
             KeyMapping.Category.register(Identifier.fromNamespaceAndPath(MOD_ID, "general"));
 
     private static final SuggestionProvider<FabricClientCommandSource> ORE_TYPE_SUGGESTIONS = (context, builder) -> {
-        String remaining = builder.getRemaining().toLowerCase(Locale.ROOT);
+        String remaining = OreType.normalizeQuery(builder.getRemaining());
         for (String id : OreType.allIds()) {
             if (id.startsWith(remaining)) {
                 builder.suggest(id);
+            }
+        }
+        if (!remaining.isEmpty()) {
+            for (String alias : OreType.suggestedAliases()) {
+                if (alias.startsWith(remaining)) {
+                    builder.suggest(alias);
+                }
+            }
+        }
+        return builder.buildFuture();
+    };
+
+    private static final SuggestionProvider<FabricClientCommandSource> SECOND_ARG_SUGGESTIONS = (context, builder) -> {
+        String firstArg = StringArgumentType.getString(context, "target");
+        String remaining = OreType.normalizeQuery(builder.getRemaining());
+        if ("detail".startsWith(remaining)) {
+            builder.suggest("detail");
+        }
+        if (tryParseInt(firstArg) != null) {
+            for (String id : OreType.allIds()) {
+                if (id.startsWith(remaining)) {
+                    builder.suggest(id);
+                }
             }
         }
         return builder.buildFuture();
@@ -172,70 +197,170 @@ public final class OreRadarClient implements ClientModInitializer {
                             })
                         )
                     )
-                    .then(ClientCommands.literal("rawblocks")
-                        .then(ClientCommands.argument("enabled", BoolArgumentType.bool())
-                            .executes(context -> {
-                                boolean enabled = BoolArgumentType.getBool(context, "enabled");
-                                OreRadarConfig.get().setIncludeRawBlocks(enabled);
-                                OreRadarConfig.saveDefault();
-                                sendToggleFeedback(context.getSource().getClient(), "oreradar.config.option.rawblocks", enabled);
-                                return 1;
-                            })
-                        )
-                    )
-                    .then(ClientCommands.literal("modded")
-                        .then(ClientCommands.argument("enabled", BoolArgumentType.bool())
-                            .executes(context -> {
-                                boolean enabled = BoolArgumentType.getBool(context, "enabled");
-                                OreRadarConfig.get().setIncludeModdedOres(enabled);
-                                OreRadarConfig.saveDefault();
-                                sendToggleFeedback(context.getSource().getClient(), "oreradar.config.option.modded", enabled);
-                                return 1;
-                            })
-                        )
-                    )
-                    .then(ClientCommands.literal("direction")
-                        .then(ClientCommands.argument("enabled", BoolArgumentType.bool())
-                            .executes(context -> {
-                                boolean enabled = BoolArgumentType.getBool(context, "enabled");
-                                OreRadarConfig.get().setShowDirection(enabled);
-                                OreRadarConfig.saveDefault();
-                                sendToggleFeedback(context.getSource().getClient(), "oreradar.config.option.direction", enabled);
-                                return 1;
-                            })
-                        )
-                    )
-                )
-                .then(ClientCommands.argument("radius", IntegerArgumentType.integer(OreScanner.MIN_RADIUS, OreScanner.MAX_RADIUS))
-                    .executes(context -> {
-                        int radius = IntegerArgumentType.getInteger(context, "radius");
-                        OreScanner.scan(context.getSource().getClient(), radius, false);
-                        return 1;
-                    })
-                    .then(ClientCommands.literal("detail")
+                    .then(buildBoolConfigNode("rawblocks", "oreradar.config.option.rawblocks", v -> OreRadarConfig.get().setIncludeRawBlocks(v)))
+                    .then(buildBoolConfigNode("modded", "oreradar.config.option.modded", v -> OreRadarConfig.get().setIncludeModdedOres(v)))
+                    .then(buildBoolConfigNode("direction", "oreradar.config.option.direction", v -> OreRadarConfig.get().setShowDirection(v)))
+                    .then(buildBoolConfigNode("fullheight", "oreradar.config.option.fullheight", v -> OreRadarConfig.get().setFullHeightScan(v)))
+                    .then(ClientCommands.literal("reset")
                         .executes(context -> {
-                            int radius = IntegerArgumentType.getInteger(context, "radius");
-                            OreScanner.scan(context.getSource().getClient(), radius, true);
+                            OreRadarConfig.resetDefault();
+                            OreScanner.sendClientChat(context.getSource().getClient(), OreScanner.prefix().append(
+                                    Component.translatable("oreradar.config.reset").withStyle(ChatFormatting.GREEN)
+                            ));
                             return 1;
                         })
+                    )
+                )
+                // Unified direct shorthand: /oreradar <ore|radius> [radius|ore|detail] [detail]
+                // Avoids Brigadier sibling-argument ambiguity between <radius> and <ore> while supporting:
+                //   /oreradar Netherite | /oreradar neth 120 | /oreradar deb detail | /oreradar 64 | /oreradar 64 dia
+                .then(ClientCommands.argument("target", StringArgumentType.word())
+                    .suggests(ORE_TYPE_SUGGESTIONS)
+                    .executes(context -> runShorthandScan(
+                            context.getSource().getClient(),
+                            StringArgumentType.getString(context, "target"),
+                            null,
+                            false
+                    ))
+                    .then(ClientCommands.literal("detail")
+                        .executes(context -> runShorthandScan(
+                                context.getSource().getClient(),
+                                StringArgumentType.getString(context, "target"),
+                                null,
+                                true
+                        ))
+                    )
+                    .then(ClientCommands.argument("second", StringArgumentType.word())
+                        .suggests(SECOND_ARG_SUGGESTIONS)
+                        .executes(context -> runShorthandScan(
+                                context.getSource().getClient(),
+                                StringArgumentType.getString(context, "target"),
+                                StringArgumentType.getString(context, "second"),
+                                false
+                        ))
+                        .then(ClientCommands.literal("detail")
+                            .executes(context -> runShorthandScan(
+                                    context.getSource().getClient(),
+                                    StringArgumentType.getString(context, "target"),
+                                    StringArgumentType.getString(context, "second"),
+                                    true
+                            ))
+                        )
                     )
                 )
         );
     }
 
-    private int runFilteredScan(Minecraft client, String oreId, int radius, boolean detailed) {
-        OreType filter = OreType.byId(oreId);
-        if (filter == null) {
-            OreScanner.sendClientChat(client, OreScanner.prefix().append(
-                    Component.translatable("oreradar.filter.unknown",
-                            Component.literal(oreId).withStyle(ChatFormatting.YELLOW),
-                            String.join(", ", OreType.allIds()))
-                            .withStyle(ChatFormatting.RED)
-            ));
-            return 0;
+    private LiteralArgumentBuilder<FabricClientCommandSource> buildBoolConfigNode(
+            String literal,
+            String optionKey,
+            Consumer<Boolean> setter
+    ) {
+        return ClientCommands.literal(literal)
+                .then(ClientCommands.argument("enabled", BoolArgumentType.bool())
+                        .executes(context -> {
+                            boolean enabled = BoolArgumentType.getBool(context, "enabled");
+                            setter.accept(enabled);
+                            OreRadarConfig.saveDefault();
+                            sendToggleFeedback(context.getSource().getClient(), optionKey, enabled);
+                            return 1;
+                        })
+                );
+    }
+
+    private int runShorthandScan(Minecraft client, String firstArg, String secondArg, boolean detailed) {
+        Integer firstNum = tryParseInt(firstArg);
+        if (firstNum != null) {
+            if (!validateRadius(client, firstNum)) {
+                return 0;
+            }
+            if (secondArg == null) {
+                OreScanner.scan(client, firstNum, detailed);
+                return 1;
+            }
+            if ("detail".equalsIgnoreCase(secondArg)) {
+                OreScanner.scan(client, firstNum, true);
+                return 1;
+            }
+            return runFilteredScan(client, secondArg, firstNum, detailed);
         }
-        OreScanner.scan(client, radius, detailed, filter);
-        return 1;
+
+        int radius = OreRadarConfig.get().getDefaultRadius();
+        if (secondArg != null) {
+            if ("detail".equalsIgnoreCase(secondArg)) {
+                detailed = true;
+            } else {
+                Integer secondNum = tryParseInt(secondArg);
+                if (secondNum == null || !validateRadius(client, secondNum)) {
+                    if (secondNum == null) {
+                        sendRadiusRangeError(client);
+                    }
+                    return 0;
+                }
+                radius = secondNum;
+            }
+        }
+        return runFilteredScan(client, firstArg, radius, detailed);
+    }
+
+    private boolean validateRadius(Minecraft client, int radius) {
+        if (radius < OreScanner.MIN_RADIUS || radius > OreScanner.MAX_RADIUS) {
+            sendRadiusRangeError(client);
+            return false;
+        }
+        return true;
+    }
+
+    private void sendRadiusRangeError(Minecraft client) {
+        OreScanner.sendClientChat(client, OreScanner.prefix().append(
+                Component.translatable("oreradar.scan.radius_out_of_range", OreScanner.MIN_RADIUS, OreScanner.MAX_RADIUS)
+                        .withStyle(ChatFormatting.RED)
+        ));
+    }
+
+    static Integer tryParseInt(String token) {
+        if (token == null || token.isEmpty()) {
+            return null;
+        }
+        int start = (token.charAt(0) == '-' || token.charAt(0) == '+') ? 1 : 0;
+        if (start == token.length() || token.length() - start > 9) {
+            return null;
+        }
+        for (int i = start; i < token.length(); i++) {
+            char c = token.charAt(i);
+            if (c < '0' || c > '9') {
+                return null;
+            }
+        }
+        return Integer.parseInt(token);
+    }
+
+    private int runFilteredScan(Minecraft client, String oreQuery, int radius, boolean detailed) {
+        return switch (OreType.resolve(oreQuery)) {
+            case OreType.MatchResult.Exact(OreType filter) -> {
+                OreScanner.scan(client, radius, detailed, filter);
+                yield 1;
+            }
+            case OreType.MatchResult.Ambiguous(var matches) -> {
+                String options = matches.stream().map(OreType::getId).collect(Collectors.joining(", "));
+                OreScanner.sendClientChat(client, OreScanner.prefix().append(
+                        Component.translatable("oreradar.filter.ambiguous",
+                                Component.literal(oreQuery).withStyle(ChatFormatting.YELLOW),
+                                options)
+                                .withStyle(ChatFormatting.YELLOW)
+                ));
+                yield 0;
+            }
+            case OreType.MatchResult.None _ -> {
+                OreScanner.sendClientChat(client, OreScanner.prefix().append(
+                        Component.translatable("oreradar.filter.unknown",
+                                Component.literal(oreQuery).withStyle(ChatFormatting.YELLOW),
+                                String.join(", ", OreType.allIds()))
+                                .withStyle(ChatFormatting.RED)
+                ));
+                yield 0;
+            }
+        };
     }
 
     private void sendToggleFeedback(Minecraft client, String optionKey, boolean enabled) {
@@ -261,6 +386,7 @@ public final class OreRadarClient implements ClientModInitializer {
         sendConfigBoolLine(client, "oreradar.config.option.rawblocks", cfg.isIncludeRawBlocks());
         sendConfigBoolLine(client, "oreradar.config.option.modded", cfg.isIncludeModdedOres());
         sendConfigBoolLine(client, "oreradar.config.option.direction", cfg.isShowDirection());
+        sendConfigBoolLine(client, "oreradar.config.option.fullheight", cfg.isFullHeightScan());
     }
 
     private void sendConfigBoolLine(Minecraft client, String optionKey, boolean value) {
@@ -289,10 +415,11 @@ public final class OreRadarClient implements ClientModInitializer {
         OreScanner.sendClientChat(client, Component.translatable("oreradar.help.title")
                 .withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD));
         OreScanner.sendClientChat(client, buildHelpCommandLine("/" + commandName, "oreradar.help.scan", defaultRadius + "m"));
+        OreScanner.sendClientChat(client, buildHelpCommandLine("/" + commandName + " <ore> [radius] [detail]", "oreradar.help.ore"));
         OreScanner.sendClientChat(client, buildHelpCommandLine("/" + commandName + " <radius>", "oreradar.help.radius", OreScanner.MIN_RADIUS, OreScanner.MAX_RADIUS));
         OreScanner.sendClientChat(client, buildHelpCommandLine("/" + commandName + " detail [radius]", "oreradar.help.detail"));
         OreScanner.sendClientChat(client, buildHelpCommandLine("/" + commandName + " filter <ore> [radius] [detail]", "oreradar.help.filter"));
-        OreScanner.sendClientChat(client, buildHelpCommandLine("/" + commandName + " config [radius|rawblocks|modded|direction]", "oreradar.help.config"));
+        OreScanner.sendClientChat(client, buildHelpCommandLine("/" + commandName + " config [radius|rawblocks|modded|direction|fullheight|reset]", "oreradar.help.config"));
         OreScanner.sendClientChat(client, Component.translatable("oreradar.help.keybind", keyBadge).withStyle(ChatFormatting.GRAY));
         OreScanner.sendClientChat(client, Component.translatable("oreradar.help.keybind_note").withStyle(ChatFormatting.DARK_GRAY));
         OreScanner.sendClientChat(client, Component.translatable("oreradar.help.tip").withStyle(ChatFormatting.GREEN));

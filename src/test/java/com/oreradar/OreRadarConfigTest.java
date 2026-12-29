@@ -53,12 +53,40 @@ class OreRadarConfigTest {
     }
 
     @Test
-    void recoversGracefullyFromCorruptedJson(@TempDir Path tempDir) throws Exception {
+    void recoversGracefullyFromCorruptedJsonAndNullPaths(@TempDir Path tempDir) throws Exception {
         Path configPath = tempDir.resolve("oreradar.json");
         Files.writeString(configPath, "{ invalid json !!!", StandardCharsets.UTF_8);
 
         OreRadarConfig loaded = OreRadarConfig.load(configPath);
         assertEquals(OreRadarConfig.DEFAULT_SCAN_RADIUS, loaded.getDefaultRadius());
         assertTrue(loaded.isIncludeRawBlocks());
+        assertFalse(loaded.isFullHeightScan());
+
+        OreRadarConfig fromNull = OreRadarConfig.load(null);
+        assertEquals(OreRadarConfig.DEFAULT_SCAN_RADIUS, fromNull.getDefaultRadius());
+        assertDoesNotThrow(() -> OreRadarConfig.save(fromNull, null));
+    }
+
+    @Test
+    void persistsFullHeightScanAndLoadsLegacyFourFieldConfig(@TempDir Path tempDir) throws Exception {
+        // Legacy 4-field JSON without fullHeightScan loads cleanly with fullHeightScan = false
+        Path legacyPath = tempDir.resolve("legacy.json");
+        Files.writeString(
+                legacyPath,
+                "{\"defaultRadius\": 32, \"includeRawBlocks\": true, \"includeModdedOres\": false, \"showDirection\": true}",
+                StandardCharsets.UTF_8
+        );
+        OreRadarConfig legacy = OreRadarConfig.load(legacyPath);
+        assertEquals(32, legacy.getDefaultRadius());
+        assertFalse(legacy.isIncludeModdedOres());
+        assertFalse(legacy.isFullHeightScan());
+
+        // 5-field config persists fullHeightScan = true and radius up to MAX_RADIUS (128)
+        Path fullPath = tempDir.resolve("full.json");
+        OreRadarConfig custom = new OreRadarConfig(128, true, true, true, true);
+        OreRadarConfig.save(custom, fullPath);
+        OreRadarConfig reloaded = OreRadarConfig.load(fullPath);
+        assertEquals(128, reloaded.getDefaultRadius());
+        assertTrue(reloaded.isFullHeightScan());
     }
 }

@@ -32,22 +32,38 @@ public final class OreRadarConfig {
     private boolean includeRawBlocks = true;
     private boolean includeModdedOres = true;
     private boolean showDirection = true;
+    private boolean fullHeightScan = false;
 
     public OreRadarConfig() {}
 
     public OreRadarConfig(int defaultRadius, boolean includeRawBlocks, boolean includeModdedOres, boolean showDirection) {
+        this(defaultRadius, includeRawBlocks, includeModdedOres, showDirection, false);
+    }
+
+    public OreRadarConfig(
+            int defaultRadius,
+            boolean includeRawBlocks,
+            boolean includeModdedOres,
+            boolean showDirection,
+            boolean fullHeightScan
+    ) {
         this.defaultRadius = clampRadius(defaultRadius);
         this.includeRawBlocks = includeRawBlocks;
         this.includeModdedOres = includeModdedOres;
         this.showDirection = showDirection;
+        this.fullHeightScan = fullHeightScan;
     }
 
     public static OreRadarConfig get() {
         return instance;
     }
 
-    public static void set(OreRadarConfig config) {
-        instance = (config != null) ? config.sanitized() : new OreRadarConfig();
+    public static OreRadarConfig resetDefault() {
+        OreRadarConfig defaults = new OreRadarConfig();
+        instance = defaults;
+        OreType.clearCache();
+        saveDefault();
+        return defaults;
     }
 
     public static Path defaultPath() {
@@ -57,6 +73,7 @@ public final class OreRadarConfig {
     public static OreRadarConfig loadDefault() {
         OreRadarConfig loaded = load(defaultPath());
         instance = loaded;
+        OreType.clearCache();
         return loaded;
     }
 
@@ -65,6 +82,9 @@ public final class OreRadarConfig {
     }
 
     public static OreRadarConfig load(Path path) {
+        if (path == null) {
+            return new OreRadarConfig();
+        }
         if (!Files.exists(path)) {
             OreRadarConfig defaults = new OreRadarConfig();
             save(defaults, path);
@@ -79,19 +99,22 @@ public final class OreRadarConfig {
             }
             return parsed.sanitized();
         } catch (IOException | JsonParseException e) {
-            LOGGER.warn("Failed to read OreRadar config at {}; using defaults.", path, e);
+            LOGGER.warn("Failed to read OreRadar config at {} ({}); using defaults.", path, e.getMessage());
             return new OreRadarConfig();
         }
     }
 
     public static void save(OreRadarConfig config, Path path) {
+        if (path == null) {
+            return;
+        }
         OreRadarConfig safeConfig = (config != null) ? config.sanitized() : new OreRadarConfig();
+        Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
         try {
             Path parent = path.getParent();
             if (parent != null) {
                 Files.createDirectories(parent);
             }
-            Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
             try (Writer writer = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
                 GSON.toJson(safeConfig, writer);
             }
@@ -101,12 +124,16 @@ public final class OreRadarConfig {
                 Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (IOException e) {
-            LOGGER.warn("Failed to save OreRadar config to {}", path, e);
+            LOGGER.warn("Failed to save OreRadar config to {}: {}", path, e.getMessage());
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+            }
         }
     }
 
     public static int clampRadius(int radius) {
-        return Math.max(OreScanner.MIN_RADIUS, Math.min(OreScanner.MAX_RADIUS, radius));
+        return Math.clamp(radius, OreScanner.MIN_RADIUS, OreScanner.MAX_RADIUS);
     }
 
     public OreRadarConfig sanitized() {
@@ -146,5 +173,13 @@ public final class OreRadarConfig {
 
     public void setShowDirection(boolean showDirection) {
         this.showDirection = showDirection;
+    }
+
+    public boolean isFullHeightScan() {
+        return fullHeightScan;
+    }
+
+    public void setFullHeightScan(boolean fullHeightScan) {
+        this.fullHeightScan = fullHeightScan;
     }
 }
